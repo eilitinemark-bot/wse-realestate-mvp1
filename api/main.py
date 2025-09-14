@@ -12,7 +12,7 @@ import os, json
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./wse.sqlite3")
 engine = create_engine(DATABASE_URL, future=True)
 
-ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "dev123")
+ADMIN_TOKENS = [t.strip() for t in os.getenv("ADMIN_TOKENS", os.getenv("ADMIN_TOKEN", "dev123")).split(",") if t.strip()]
 USD_RATE = float(os.getenv("CURRENCY_USD_RATE", "390.0"))
 
 Base = declarative_base()
@@ -41,6 +41,8 @@ class Listing(Base):
     type = Column(String, default="apartment", index=True)  # apartment|house
     is_house_yard = Column(Boolean, default=False, index=True)
     house_part = Column(String, default="full")             # full|part
+    description = Column(Text, default="")
+    admin_token = Column(String, index=True)
     lat = Column(Float)
     lng = Column(Float)
     price_per_sqm = Column(Float)
@@ -97,6 +99,7 @@ class ListingOut(BaseModel):
     type: Literal["apartment","house"]
     is_house_yard: bool
     house_part: str
+    description: str = ""
     lat: float
     lng: float
     price_per_sqm: float
@@ -116,6 +119,7 @@ class ListingIn(BaseModel):
     is_new_building: bool = False
     lat: float
     lng: float
+    description: str = ""
     has_ac: bool = False
     has_oven: bool = False
     has_dishwasher: bool = False
@@ -143,6 +147,7 @@ class ListingUpdate(BaseModel):
     is_new_building: Optional[bool] = None
     lat: Optional[float] = None
     lng: Optional[float] = None
+    description: Optional[str] = None
     has_ac: Optional[bool] = None
     has_oven: Optional[bool] = None
     has_dishwasher: Optional[bool] = None
@@ -169,10 +174,11 @@ app.add_middleware(
 )
 
 # --- admin helper ---
-def ensure_admin(request: Request):
+def ensure_admin(request: Request) -> str:
     token = request.headers.get("X-Admin-Token")
-    if not token or token != ADMIN_TOKEN:
+    if not token or token not in ADMIN_TOKENS:
         raise HTTPException(401, "Unauthorized")
+    return token
 
 # --- healthcheck ---
 @app.get("/api/ping")
@@ -216,14 +222,6 @@ def search(
         for i, r in enumerate(rows):
             out[i]["photos"] = json.loads(r.photos_json or "[]")
         return out
-    with Session(engine) as s:
-        q = s.query(Listing)
-        # фильтры как у тебя
-        rows = q.order_by(Listing.created_at.desc()).all()
-        out = [ListingOut.model_validate(r).model_dump() for r in rows]
-        for i, r in enumerate(rows):
-            out[i]["photos"] = json.loads(r.photos_json or "[]")
-        return out
 
 # --- детальная карточка ---
 @app.get("/api/listings/{lid}", response_model=ListingOut)
@@ -255,28 +253,39 @@ async def upload_image(file: UploadFile = File(...)):
 # --- ADMIN CRUD ---
 @app.post("/api/admin/listings", response_model=ListingOut)
 def admin_create_listing(payload: ListingIn, request: Request):
-    ensure_admin(request)
-    price_usd = payload.price_usd if payload.price_usd else round(payload.price_amd / USD_RATE, 2)
-    price_per_sqm = round(payload.price_amd / payload.area_sqm, 2)
+    token = ensure_admin(request)
+
+    # вычисляем производные поля
+    price_usd = payload.price_usd if payload.price_usd is not None else round(payload.price_amd / USD_RATE, 2)
+    price_per_sqm = round(payload.price_amd / payload.area_sqm, 2) if payload.area_sqm else None
+
     with Session(engine) as s:
-        row = Listing(**payload.model_dump(exclude={"photos"}), 
-                      price_usd=price_usd,
-                      price_per_sqm=price_per_sqm,
-                      photos_json=json.dumps(payload.photos or []))
+        data = payload.model_dump(exclude={"photos", "price_usd", "price_per_sqm"})
+        row = Listing(
+            **data,
+            price_usd=price_usd,
+            price_per_sqm=price_per_sqm,
+            admin_token=token,
+            photos_json=json.dumps(payload.photos or []),
+        )
         s.add(row)
         s.commit()
         s.refresh(row)
+
         item = ListingOut.model_validate(row).model_dump()
         item["photos"] = json.loads(row.photos_json or "[]")
+        item["description"] = row.description or ""
         return item
 
 @app.put("/api/admin/listings/{lid}", response_model=ListingOut)
 def admin_update_listing(lid: int, payload: ListingUpdate, request: Request):
-    ensure_admin(request)
+    token = ensure_admin(request)
     with Session(engine) as s:
         row = s.get(Listing, lid)
         if not row:
             raise HTTPException(404, "Not found")
+        if row.admin_token and row.admin_token != token:
+            raise HTTPException(403, "Forbidden")
         data = payload.model_dump(exclude_unset=True)
         if "price_amd" in data and ("area_sqm" in data or row.area_sqm):
             area = data.get("area_sqm", row.area_sqm)
@@ -293,15 +302,28 @@ def admin_update_listing(lid: int, payload: ListingUpdate, request: Request):
         s.refresh(row)
         item = ListingOut.model_validate(row).model_dump()
         item["photos"] = json.loads(row.photos_json or "[]")
+        item["description"] = row.description or ""
         return item
 
 @app.delete("/api/admin/listings/{lid}")
 def admin_delete_listing(lid: int, request: Request):
-    ensure_admin(request)
+    token = ensure_admin(request)
     with Session(engine) as s:
         row = s.get(Listing, lid)
         if not row:
             return {"ok": True}
+        if row.admin_token and row.admin_token != token:
+            raise HTTPException(403, "Forbidden")
         s.delete(row)
         s.commit()
         return {"ok": True}
+
+@app.get("/api/admin/my-listings", response_model=list[ListingOut])
+def admin_my_listings(request: Request):
+    token = ensure_admin(request)
+    with Session(engine) as s:
+        rows = s.query(Listing).filter(Listing.admin_token == token).order_by(Listing.created_at.desc()).all()
+        out = [ListingOut.model_validate(r).model_dump() for r in rows]
+        for i, r in enumerate(rows):
+            out[i]["photos"] = json.loads(r.photos_json or "[]")
+        return out
